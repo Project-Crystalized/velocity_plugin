@@ -116,11 +116,11 @@ class QueueMembershipTest {
 	}
 
 	@Test
-	void noAvailableServerDoesNotAdd() {
+	void queuesEvenWithNoAvailableServer() {
 		queue.servers.clear();
 		Player p = player(true);
 		queue.addPlayerToQueue(p);
-		assertEquals(0, queue.players.size());
+		assertTrue(queue.players.contains(p));
 	}
 
 	@Test

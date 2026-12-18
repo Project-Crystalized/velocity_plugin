@@ -23,6 +23,7 @@ import net.kyori.adventure.title.Title;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -63,6 +64,7 @@ public class QueueSystem {
     protected enum ServerStatus{
         ONLINE_AVAILABLE,
         ONLINE_INGAME,
+        LOCKED,
         OFFLINE,
     }
     protected enum queueTypes{
@@ -71,6 +73,56 @@ public class QueueSystem {
         knockoff,
         crystalblitz,
         crystalblitz_duos,
+    }
+
+    // Litestrike servers can host multiple games at once; after dispatching a batch
+    // we lock the server for this long so the backend can consume the batch before
+    // another one is sent.
+    static final long LITESTRIKE_LOCK_MILLIS = 15_000L;
+
+    static boolean isLitestrikeQueue(queueTypes type) {
+        return type == queueTypes.litestrike || type == queueTypes.litestrike_ranked;
+    }
+
+    static boolean isLitestrikeBackend(RegisteredServer server) {
+        for (GameQueue q : queues) {
+            if (!isLitestrikeQueue(q.type)) {
+                continue;
+            }
+            for (GameServer s : q.servers) {
+                if (s.server.equals(server)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static Set<UUID> readRoster(ByteArrayDataInput in) {
+        String csv = in.readUTF();
+        Set<UUID> roster = new HashSet<>();
+        if (!csv.isEmpty()) {
+            for (String uuid : csv.split(",")) {
+                roster.add(UUID.fromString(uuid));
+            }
+        }
+        return roster;
+    }
+
+    // Locks the server in both litestrike queues (each queue keeps its own GameServer wrapper).
+    static void lockLitestrikeServer(RegisteredServer server, long millis) {
+        long until = System.currentTimeMillis() + millis;
+        for (GameQueue q : queues) {
+            if (!isLitestrikeQueue(q.type)) {
+                continue;
+            }
+            for (GameServer s : q.servers) {
+                if (s.server.equals(server)) {
+                    s.available = ServerStatus.LOCKED;
+                    s.lockedUntil = until;
+                }
+            }
+        }
     }
 
     public QueueSystem(ProxyServer server, Velocity_plugin plugin) {
@@ -142,15 +194,56 @@ public class QueueSystem {
         String message = in.readUTF();
         //Velocity_plugin.logger.info("queue message");
         if (message.contains("start_game")) {
+            boolean litestrike = QueueSystem.isLitestrikeBackend(backend.getServer());
+            Set<UUID> roster = litestrike ? QueueSystem.readRoster(in) : Set.of();
             for (GameQueue q : queues) {
                 for (GameServer s : q.servers) {
-                    if (s.server.equals(backend.getServer())) {
+                    if (!s.server.equals(backend.getServer())) {
+                        continue;
+                    }
+                    if (QueueSystem.isLitestrikeQueue(s.type)) {
+                        // litestrike servers can host multiple games; busy state is handled by the dispatch lock,
+                        // and rejoin tracking uses the exact roster sent by the backend
+                        s.playersInGame.addAll(roster);
+                        for (Player p : s.server.getPlayersConnected()) {
+                            if (roster.contains(p.getUniqueId())) {
+                                QueueSystem.removeFromAllQueues(p);
+                            }
+                        }
+                    } else {
                         s.isGoing = true;
                         s.playersInGame.clear();
                         for (Player p : s.server.getPlayersConnected()) {
                             QueueSystem.removeFromAllQueues(p);
                             s.playersInGame.add(p.getUniqueId());
                         }
+                    }
+                }
+            }
+            if (litestrike) {
+                // a player can only be in one active game; clear stale rejoin entries on older servers
+                for (UUID id : roster) {
+                    for (GameQueue q : queues) {
+                        if (!QueueSystem.isLitestrikeQueue(q.type)) {
+                            continue;
+                        }
+                        for (GameServer s : q.servers) {
+                            if (!s.server.equals(backend.getServer())) {
+                                s.playersInGame.remove(id);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (message.contains("end_game")) {
+            Set<UUID> roster = QueueSystem.readRoster(in);
+            for (GameQueue q : queues) {
+                if (!QueueSystem.isLitestrikeQueue(q.type)) {
+                    continue;
+                }
+                for (GameServer s : q.servers) {
+                    if (s.server.equals(backend.getServer())) {
+                        s.playersInGame.removeAll(roster);
                     }
                 }
             }
@@ -211,6 +304,9 @@ class GameQueue{
 
         proxyServer.getScheduler().buildTask(plugin, () -> {
             //Queue timer
+            for (GameServer s : servers) {
+                s.refreshLock();
+            }
             players.removeIf(p -> !p.isActive());
             boolean ready = players.size() >= needed && (!needsEvenTeams || players.size() % 2 == 0);
             if (ready && !queueTimerStarted) {
@@ -242,9 +338,13 @@ class GameQueue{
                     p.sendActionBar(translatable("crystalized.generic.queue.for").append(name).append(text(" (" + players.size() + "/" + needed + "), ").append(translatable("crystalized.generic.queue.teleporting")).append(text(timer))));
                 }
                 if (timer == 0) {
-                    sendAllPlayersToServer(type);
-                    queueTimerStarted = false;
-                    timer = 15;
+                    if (sendAllPlayersToServer(type)) {
+                        queueTimerStarted = false;
+                        timer = 15;
+                    } else {
+                        // no server available; keep the countdown running and retry in 15s
+                        timer = 15;
+                    }
                 }
             } else {
                 timer = 15;
@@ -264,6 +364,7 @@ class GameQueue{
 
     boolean hasAvailableServer() {
         for (GameServer s : servers) {
+            s.refreshLock();
             if (s.available.equals(QueueSystem.ServerStatus.ONLINE_AVAILABLE)) {
                 return true;
             }
@@ -367,19 +468,12 @@ class GameQueue{
         if (players.size() == max) {
             p.sendMessage(translatable("crystalized.generic.queue.full", List.of(name)));
         } else {
-            for (GameServer s : servers) {
-                if (s.available.equals(QueueSystem.ServerStatus.ONLINE_AVAILABLE)) {
-                    players.add(p);
-                    p.sendMessage(translatable("crystalized.generic.queue.queued_for").append(name));
-                    ByteArrayDataOutput out = ByteStreams.newDataOutput();
-                    out.writeUTF("queue");
-                    out.writeUTF("enter");
-                    if(p.getCurrentServer().isPresent()) p.getCurrentServer().get().sendPluginMessage(Velocity_plugin.CRYSTAL_CHANNEL, out.toByteArray());
-                    return;
-                }
-            }
-
-            p.sendMessage(translatable("crystalized.generic.queue.unavailable").color(NamedTextColor.RED).append(name).append(translatable("crystalized.generic.queue.try_again").color(NamedTextColor.RED)));
+            players.add(p);
+            p.sendMessage(translatable("crystalized.generic.queue.queued_for").append(name));
+            ByteArrayDataOutput out = ByteStreams.newDataOutput();
+            out.writeUTF("queue");
+            out.writeUTF("enter");
+            if(p.getCurrentServer().isPresent()) p.getCurrentServer().get().sendPluginMessage(Velocity_plugin.CRYSTAL_CHANNEL, out.toByteArray());
         }
     }
 
@@ -390,13 +484,17 @@ class GameQueue{
         }
     }
 
-    public void sendAllPlayersToServer(QueueSystem.queueTypes type) {
+    public boolean sendAllPlayersToServer(QueueSystem.queueTypes type) {
         List<GameServer> templist = new ArrayList<>(servers);
         Collections.shuffle(templist);
 
         for (GameServer target : templist) {
+            target.refreshLock();
             if (!target.available.equals(QueueSystem.ServerStatus.ONLINE_AVAILABLE)) {
                 continue;
+            }
+            if (QueueSystem.isLitestrikeQueue(type)) {
+                QueueSystem.lockLitestrikeServer(target.server, QueueSystem.LITESTRIKE_LOCK_MILLIS);
             }
             List<Player> sent = new ArrayList<>(players);
             players.removeAll(sent);
@@ -411,13 +509,18 @@ class GameQueue{
                 if (future == null) future = connectFuture;
             }
             sendAdditionalMessage(target, type, future);
-            return;
+            return true;
         }
 
         Velocity_plugin.logger.error("Queing failed no servers available");
+        Component retryMessage = translatable("crystalized.generic.queue.unavailable").color(NamedTextColor.RED)
+                .append(name)
+                .append(translatable("crystalized.generic.queue.try_again").color(NamedTextColor.RED))
+                .append(text(" Check /queuestatus for server status.").color(NamedTextColor.GRAY));
         for (Player p : players) {
-            p.sendMessage(translatable("crystalized.generic.queue.unavailable").color(NamedTextColor.RED).append(name).append(translatable("crystalized.generic.queue.try_again").color(NamedTextColor.RED)));
+            p.sendMessage(retryMessage);
         }
+        return false;
     }
 
     public void sendAdditionalMessage(GameServer s, QueueSystem.queueTypes type, CompletableFuture<ConnectionRequestBuilder.Result> future){
@@ -445,11 +548,28 @@ class GameServer{
     QueueSystem.queueTypes type;
     QueueSystem.ServerStatus available = QueueSystem.ServerStatus.OFFLINE;
     boolean isGoing = false;
-    public List<UUID> playersInGame = new ArrayList<>(); // for rejoining
+    long lockedUntil = 0;
+    public Set<UUID> playersInGame = ConcurrentHashMap.newKeySet(); // for rejoining
 
     public GameServer(RegisteredServer server, QueueSystem.queueTypes type) {
         this.type = type;
         this.server = server;
+    }
+
+    boolean isLitestrike() {
+        return QueueSystem.isLitestrikeQueue(type);
+    }
+
+    long lockRemainingMillis() {
+        return Math.max(0, lockedUntil - System.currentTimeMillis());
+    }
+
+    // Litestrike servers unlock themselves once the dispatch lock expires; no start_game required.
+    void refreshLock() {
+        if (isLitestrike() && available == QueueSystem.ServerStatus.LOCKED
+                && System.currentTimeMillis() >= lockedUntil) {
+            available = QueueSystem.ServerStatus.ONLINE_AVAILABLE;
+        }
     }
 
     protected void updateServerStatus() {
@@ -462,14 +582,22 @@ class GameServer{
 								if (!error.getMessage().contains("Connection refused")) {
 									Velocity_plugin.logger.warn("got unknown error when pinging backend: " + error.toString());
 								}
-            } else if (server.getPlayersConnected().isEmpty() && isGoing) {
-                available = QueueSystem.ServerStatus.ONLINE_AVAILABLE;
-                isGoing = false;
-                playersInGame.clear();
-            } else if (isGoing) {
-                available = QueueSystem.ServerStatus.ONLINE_INGAME;
             } else {
-                available = QueueSystem.ServerStatus.ONLINE_AVAILABLE;
+                if (server.getPlayersConnected().isEmpty()) {
+                    playersInGame.clear();
+                }
+                if (isLitestrike()) {
+                    available = System.currentTimeMillis() < lockedUntil
+                            ? QueueSystem.ServerStatus.LOCKED
+                            : QueueSystem.ServerStatus.ONLINE_AVAILABLE;
+                } else if (server.getPlayersConnected().isEmpty() && isGoing) {
+                    available = QueueSystem.ServerStatus.ONLINE_AVAILABLE;
+                    isGoing = false;
+                } else if (isGoing) {
+                    available = QueueSystem.ServerStatus.ONLINE_INGAME;
+                } else {
+                    available = QueueSystem.ServerStatus.ONLINE_AVAILABLE;
+                }
             }
             if (status != available) {
                 Velocity_plugin.logger.info("[QueueSystem] " + server.getServerInfo().getName() + " has changed availability from " + status + " to " + available);
@@ -640,6 +768,7 @@ class QueueCommand{
     }
 
     private static Component serverStatusLine(GameServer s) {
+        s.refreshLock();
         String name = s.server.getServerInfo().getName();
         int cut = name.indexOf('_');
         String shortName = cut < 0 ? name : name.substring(cut + 1);
@@ -647,10 +776,14 @@ class QueueCommand{
         String status = "offline";
         if (s.available == QueueSystem.ServerStatus.ONLINE_AVAILABLE) {
             color = NamedTextColor.GREEN;
-            status = "available";
+            status = "available (" + s.server.getPlayersConnected().size() + " players)";
         } else if (s.available == QueueSystem.ServerStatus.ONLINE_INGAME) {
             color = NamedTextColor.GOLD;
             status = "in game (" + s.server.getPlayersConnected().size() + " players)";
+        } else if (s.available == QueueSystem.ServerStatus.LOCKED) {
+            color = NamedTextColor.YELLOW;
+            long seconds = (s.lockRemainingMillis() + 999) / 1000;
+            status = "locked (" + seconds + "s left, " + s.server.getPlayersConnected().size() + " players)";
         }
         return text("    ").append(text(shortName, NamedTextColor.WHITE))
                 .append(text(": ", NamedTextColor.WHITE)).append(text(status, color));

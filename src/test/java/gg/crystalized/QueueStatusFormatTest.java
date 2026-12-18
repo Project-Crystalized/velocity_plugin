@@ -42,7 +42,7 @@ class QueueStatusFormatTest {
 				"getCurrentServer", Optional.empty()));
 	}
 
-	void addBackend(String name, QueueSystem.queueTypes type, QueueSystem.ServerStatus status,
+	GameServer addBackend(String name, QueueSystem.queueTypes type, QueueSystem.ServerStatus status,
 			List<Player> connected) {
 		ServerInfo info = new ServerInfo(name, new java.net.InetSocketAddress("127.0.0.1", 25565));
 		RegisteredServer server = Mocks.mock(RegisteredServer.class,
@@ -50,6 +50,7 @@ class QueueStatusFormatTest {
 		GameServer backend = new GameServer(server, type);
 		backend.available = status;
 		QueueSystem.getQueue(type).servers.add(backend);
+		return backend;
 	}
 
 	static String rendered(ProxyServer proxy) {
@@ -85,7 +86,7 @@ class QueueStatusFormatTest {
 		String text = rendered(proxy);
 		assertTrue(text.contains("2 queued (6 needed / 10 max)"));
 		assertTrue(text.contains("mall"));
-		assertTrue(text.contains("available"));
+		assertTrue(text.contains("available (0 players)"));
 		assertTrue(text.contains("cargo"));
 		assertTrue(text.contains("offline"));
 		assertTrue(text.contains("in game (3 players)"));
@@ -94,6 +95,17 @@ class QueueStatusFormatTest {
 		assertFalse(text.contains("ONLINE_AVAILABLE"));
 		assertFalse(text.contains("ONLINE_INGAME"));
 		assertFalse(text.contains("OFFLINE"));
+	}
+
+	@Test
+	void lockedServerShownAsLocked() {
+		GameServer backend = addBackend("litestrike_mall", QueueSystem.queueTypes.litestrike,
+				QueueSystem.ServerStatus.LOCKED, List.of());
+		backend.lockedUntil = System.currentTimeMillis() + 5000;
+		String text = rendered(proxy);
+		assertTrue(text.contains("locked ("));
+		assertTrue(text.contains("0 players"));
+		assertFalse(text.contains("in game"));
 	}
 
 	@Test
