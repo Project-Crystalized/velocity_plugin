@@ -50,6 +50,10 @@ class SmallGameVoteTest {
 	}
 
 	Player voter(List<List<Object[]>> inboxes) {
+		return voter(inboxes, "voter");
+	}
+
+	Player voter(List<List<Object[]>> inboxes, String username) {
 		ConnectionRequestBuilder.Result result = Mocks.mock(ConnectionRequestBuilder.Result.class,
 				Map.of("isSuccessful", true));
 		ConnectionRequestBuilder builder = Mocks.mock(ConnectionRequestBuilder.class,
@@ -58,7 +62,7 @@ class SmallGameVoteTest {
 		Map<String, Object> stubs = new HashMap<>();
 		stubs.put("getUniqueId", UUID.randomUUID());
 		stubs.put("isActive", true);
-		stubs.put("getUsername", "voter");
+		stubs.put("getUsername", username);
 		stubs.put("getCurrentServer", Optional.empty());
 		stubs.put("createConnectionRequest", builder);
 		Player p = Mocks.recording(Player.class, calls, stubs);
@@ -121,6 +125,38 @@ class SmallGameVoteTest {
 		for (List<Object[]> inbox : inboxes) {
 			long titles = inbox.stream().filter(c -> c[0].equals("showTitle")).count();
 			assertEquals(2, titles);
+		}
+	}
+
+	@Test
+	void votesAreBroadcastToEveryoneWithTallyAndVoter() throws Exception {
+		List<Player> voters = new ArrayList<>();
+		List<List<Object[]>> inboxes = new ArrayList<>();
+		String[] names = { "alice", "bob", "carol", "dave" };
+		for (String name : names) {
+			Player p = voter(inboxes, name);
+			voters.add(p);
+			queue.addPlayerToQueue(p);
+		}
+		tick(60);
+		for (List<Object[]> inbox : inboxes) {
+			inbox.clear();
+		}
+
+		vote(voters.get(0), "yes");
+		for (List<Object[]> inbox : inboxes) {
+			assertTrue(inbox.stream().anyMatch(c -> c[0].equals("sendMessage")
+					&& ((Object[]) c[1])[0].toString().contains("smallgame.voted")
+					&& ((Object[]) c[1])[0].toString().contains("alice")
+					&& ((Object[]) c[1])[0].toString().contains("1")));
+		}
+
+		vote(voters.get(1), "no");
+		for (List<Object[]> inbox : inboxes) {
+			assertTrue(inbox.stream().anyMatch(c -> c[0].equals("sendMessage")
+					&& ((Object[]) c[1])[0].toString().contains("smallgame.voted")
+					&& ((Object[]) c[1])[0].toString().contains("bob")
+					&& ((Object[]) c[1])[0].toString().contains("1")));
 		}
 	}
 

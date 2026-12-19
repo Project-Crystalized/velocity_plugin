@@ -644,10 +644,18 @@ class QueueCommand{
                                     for (GameQueue gq : QueueSystem.queues) {
                                         if (gq.players.contains(p) && gq.type == QueueSystem.queueTypes.litestrike
                                                 && gq.smallGameVoteTimer > 0) {
-                                            gq.smallGameVotes.put(p.getUniqueId(), choice.equalsIgnoreCase("yes"));
+                                            boolean yes = choice.equalsIgnoreCase("yes");
+                                            gq.smallGameVotes.put(p.getUniqueId(), yes);
                                             long yesVotes = gq.smallGameVotes.values().stream().filter(Boolean.TRUE::equals).count();
-                                            p.sendMessage(translatable("crystalized.generic.queue.smallgame.voted",
-                                                    List.of(text(yesVotes + "/4"))).color(NamedTextColor.GREEN));
+                                            Component voteMessage = translatable(
+                                                    "crystalized.generic.queue.smallgame.voted",
+                                                    List.of(text(String.valueOf(yesVotes)), text(p.getUsername()),
+                                                            translatable(yes ? "crystalized.generic.yes"
+                                                                    : "crystalized.generic.no")))
+                                                    .color(yes ? NamedTextColor.GREEN : NamedTextColor.RED);
+                                            for (Player queued : gq.players) {
+                                                queued.sendMessage(voteMessage);
+                                            }
                                             return Command.SINGLE_SUCCESS;
                                         }
                                     }
