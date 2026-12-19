@@ -30,6 +30,9 @@ import static net.kyori.adventure.text.format.NamedTextColor.YELLOW;
 
 import net.kyori.adventure.text.format.NamedTextColor;
 
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.util.*;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -154,9 +157,30 @@ public class Velocity_plugin {
 		}
 	}
 
+	static boolean isYggdrasil(Player p) {
+		InetSocketAddress remote = p.getRemoteAddress();
+		if (remote == null) return false;
+		InetAddress addr = remote.getAddress();
+		// Yggdrasil uses IPv6 addresses from 200::/7
+		return addr instanceof Inet6Address && (addr.getAddress()[0] & 0xfe) == 0x02;
+	}
+
+	private static boolean onLobby(Player p) {
+		return p.getCurrentServer()
+				.map(c -> c.getServer().getServerInfo().getName().equals("lobby"))
+				.orElse(false);
+	}
+
 	@Subscribe
 	public void onPostConnect(ServerPostConnectEvent e){
 		syncQueueState(e.getPlayer());
+		if (e.getPreviousServer() == null && onLobby(e.getPlayer()) && isYggdrasil(e.getPlayer())) {
+			Component msg = text(e.getPlayer().getUsername() + " joined via the Yggdrasil network!")
+					.color(NamedTextColor.AQUA);
+			for (Player p : server.getAllPlayers()) {
+				if (onLobby(p)) p.sendMessage(msg);
+			}
+		}
 		if(!newPlayers.contains(e.getPlayer().getUniqueId())) return;
 		Databases.deletePlayerData(e.getPlayer());
 		Databases.deleteSettings(e.getPlayer());
