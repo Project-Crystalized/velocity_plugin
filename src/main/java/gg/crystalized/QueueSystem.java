@@ -16,11 +16,8 @@ import com.velocitypowered.api.proxy.ProxyServer;
 import com.velocitypowered.api.proxy.ServerConnection;
 import com.velocitypowered.api.proxy.server.RegisteredServer;
 import net.kyori.adventure.text.Component;
-import net.kyori.adventure.text.event.ClickEvent;
 import net.kyori.adventure.text.format.NamedTextColor;
-import net.kyori.adventure.title.Title;
 
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -130,7 +127,7 @@ public class QueueSystem {
         this.server = server;
 
         //NOTE: These need to be unique, no duplicates otherwise we may have issues with for loops and/or commands iterating through the queues list
-        queues.add(new GameQueue(server, plugin, queueTypes.litestrike, 6, 10, translatable("crystalized.game.litestrike.name").color(NamedTextColor.GREEN), true));
+        queues.add(new GameQueue(server, plugin, queueTypes.litestrike, 4, 10, translatable("crystalized.game.litestrike.name").color(NamedTextColor.GREEN), true));
         queues.add(new GameQueue(server, plugin, queueTypes.litestrike_ranked, 6, 10, text("Litestrike Ranked").color(NamedTextColor.GREEN), true));
         queues.add(new GameQueue(server, plugin, queueTypes.knockoff, 3, 12, translatable("crystalized.game.knockoff.name").color(NamedTextColor.GOLD), false));
         queues.add(new GameQueue(server, plugin, queueTypes.crystalblitz, 3, 16, translatable("crystalized.game.crystalblitz.name").color(NamedTextColor.LIGHT_PURPLE), false));
@@ -269,13 +266,6 @@ class GameQueue{
     boolean needsEvenTeams;
     public boolean open = true;
 
-    // 2v2 offer for a stuck casual 4-stack: after waiting a
-    // while, ask all 4 if they want to play 2v2 instead. unanimous yes starts it.
-    int smallGameWait = 0;
-    int smallGameVoteTimer = 0;
-    int smallGameCooldown = 0;
-    final Map<UUID, Boolean> smallGameVotes = new ConcurrentHashMap<>();
-
     public GameQueue(ProxyServer proxyServer, Velocity_plugin plugin, QueueSystem.queueTypes type, int playersNeededToStart, int playersMaxLimit,  Component visualName, boolean needsEvenTeams) {
         this.type = type;
         this.needsEvenTeams = needsEvenTeams;
@@ -356,108 +346,7 @@ class GameQueue{
                     p.sendActionBar(translatable("crystalized.generic.queue.actionbar", translatableList));
                 }
             }
-            tickSmallGameVote();
-
-
         }).repeat(1, TimeUnit.SECONDS).schedule();
-    }
-
-    boolean hasAvailableServer() {
-        for (GameServer s : servers) {
-            s.refreshLock();
-            if (s.available.equals(QueueSystem.ServerStatus.ONLINE_AVAILABLE)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private void resetSmallGameVote() {
-        smallGameWait = 0;
-        smallGameVoteTimer = 0;
-        smallGameVotes.clear();
-    }
-
-    private void tickSmallGameVote() {
-        if (type != QueueSystem.queueTypes.litestrike) {
-            return;
-        }
-        if (smallGameCooldown > 0) {
-            smallGameCooldown--;
-        }
-        // drop votes of players who left through any path (leave, kick, sweep,
-        // disconnect) so a rejoiner never inherits a stale vote
-        smallGameVotes.keySet().removeIf(
-                uuid -> players.stream().noneMatch(p -> p.getUniqueId().equals(uuid)));
-        if (queueTimerStarted || players.size() != 4) {
-            resetSmallGameVote();
-            return;
-        }
-        if (smallGameVoteTimer > 0) {
-            boolean anyNo = false;
-            boolean allYes = true;
-            for (Player p : players) {
-                Boolean vote = smallGameVotes.get(p.getUniqueId());
-                if (Boolean.FALSE.equals(vote)) {
-                    anyNo = true;
-                }
-                if (!Boolean.TRUE.equals(vote)) {
-                    allYes = false;
-                }
-            }
-            if (anyNo) {
-                failSmallGameVote();
-                return;
-            }
-            if (allYes) {
-                sendAllPlayersToServer(type);
-                resetSmallGameVote();
-                smallGameCooldown = 60;
-                return;
-            }
-            smallGameVoteTimer--;
-            if (smallGameVoteTimer == 10) {
-                for (Player p : players) {
-                    showVoteTitle(p);
-                }
-            }
-            if (smallGameVoteTimer <= 0) {
-                failSmallGameVote();
-            }
-            return;
-        }
-        if (smallGameCooldown > 0) {
-            return;
-        }
-        smallGameWait++;
-        if (smallGameWait >= 60 && hasAvailableServer()) {
-            smallGameVoteTimer = 20;
-            smallGameVotes.clear();
-            for (Player p : players) {
-                Component yes = translatable("crystalized.generic.yes").color(NamedTextColor.GREEN)
-                        .clickEvent(ClickEvent.runCommand("/queue vote yes"));
-                Component no = translatable("crystalized.generic.no").color(NamedTextColor.RED)
-                        .clickEvent(ClickEvent.runCommand("/queue vote no"));
-                p.sendMessage(translatable("crystalized.generic.queue.smallgame.ask").append(text(" "))
-                        .append(yes).append(text(" ")).append(no));
-                showVoteTitle(p);
-            }
-        }
-    }
-
-    private void showVoteTitle(Player p) {
-        p.showTitle(Title.title(
-                text("Play a 2v2?"),
-                text("Vote in chat now"),
-                Title.Times.times(Duration.ofMillis(250), Duration.ofSeconds(3), Duration.ofMillis(500))));
-    }
-
-    private void failSmallGameVote() {
-        for (Player p : players) {
-            p.sendMessage(translatable("crystalized.generic.queue.smallgame.failed").color(NamedTextColor.RED));
-        }
-        resetSmallGameVote();
-        smallGameCooldown = 60;
     }
 
     public void addPlayerToQueue(Player p) {
@@ -626,45 +515,6 @@ class QueueCommand{
                                 })
                         )
                 )
-                .then(BrigadierCommand.literalArgumentBuilder("vote")
-                        .executes(ctx -> {
-                            ctx.getSource().sendMessage(text("Usage: /queue vote <yes|no>").color(NamedTextColor.RED));
-                            return Command.SINGLE_SUCCESS;
-                        })
-                        .then(BrigadierCommand.requiredArgumentBuilder("choice", StringArgumentType.word())
-                                .executes(ctx -> {
-                                    if (!(ctx.getSource() instanceof Player p)) {
-                                        return Command.SINGLE_SUCCESS;
-                                    }
-                                    String choice = ctx.getArgument("choice", String.class);
-                                    if (!choice.equalsIgnoreCase("yes") && !choice.equalsIgnoreCase("no")) {
-                                        ctx.getSource().sendMessage(text("Usage: /queue vote <yes|no>").color(NamedTextColor.RED));
-                                        return Command.SINGLE_SUCCESS;
-                                    }
-                                    for (GameQueue gq : QueueSystem.queues) {
-                                        if (gq.players.contains(p) && gq.type == QueueSystem.queueTypes.litestrike
-                                                && gq.smallGameVoteTimer > 0) {
-                                            boolean yes = choice.equalsIgnoreCase("yes");
-                                            gq.smallGameVotes.put(p.getUniqueId(), yes);
-                                            long yesVotes = gq.smallGameVotes.values().stream().filter(Boolean.TRUE::equals).count();
-                                            Component voteMessage = translatable(
-                                                    "crystalized.generic.queue.smallgame.voted",
-                                                    List.of(text(String.valueOf(yesVotes)), text(p.getUsername()),
-                                                            translatable(yes ? "crystalized.generic.yes"
-                                                                    : "crystalized.generic.no")))
-                                                    .color(yes ? NamedTextColor.GREEN : NamedTextColor.RED);
-                                            for (Player queued : gq.players) {
-                                                queued.sendMessage(voteMessage);
-                                            }
-                                            return Command.SINGLE_SUCCESS;
-                                        }
-                                    }
-                                    ctx.getSource().sendMessage(
-                                            translatable("crystalized.generic.queue.smallgame.novote").color(NamedTextColor.RED));
-                                    return Command.SINGLE_SUCCESS;
-                                })
-                        )
-                )
                 .build();
 
         return new BrigadierCommand(commandNode);
@@ -744,8 +594,9 @@ class QueueCommand{
         GameQueue litestrike = QueueSystem.getQueue(QueueSystem.queueTypes.litestrike);
         GameQueue ranked = QueueSystem.getQueue(QueueSystem.queueTypes.litestrike_ranked);
         lines.add(text("  ").append(litestrike.name).append(text(":")));
-        lines.add(text("    " + litestrike.players.size() + " queued casual, " + ranked.players.size()
-                + " queued ranked (" + litestrike.needed + " needed / " + litestrike.max + " max)"));
+        lines.add(text("    " + litestrike.players.size() + " queued casual (" + litestrike.needed + " needed / "
+                + litestrike.max + " max), " + ranked.players.size() + " queued ranked (" + ranked.needed
+                + " needed / " + ranked.max + " max)"));
         for (GameServer s : litestrike.servers) {
             lines.add(serverStatusLine(s));
         }
