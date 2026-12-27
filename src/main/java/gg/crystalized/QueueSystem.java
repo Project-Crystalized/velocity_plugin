@@ -743,8 +743,9 @@ class QueueCommand{
         // Litestrike + ranked share one server pool: show together as one category
         GameQueue litestrike = QueueSystem.getQueue(QueueSystem.queueTypes.litestrike);
         GameQueue ranked = QueueSystem.getQueue(QueueSystem.queueTypes.litestrike_ranked);
-        lines.add(queueLine(litestrike));
-        lines.add(queueLine(ranked));
+        lines.add(text("  ").append(litestrike.name).append(text(":")));
+        lines.add(text("    " + litestrike.players.size() + " queued casual, " + ranked.players.size()
+                + " queued ranked (" + litestrike.needed + " needed / " + litestrike.max + " max)"));
         for (GameServer s : litestrike.servers) {
             lines.add(serverStatusLine(s));
         }

@@ -66,7 +66,7 @@ class QueueStatusFormatTest {
 		String text = rendered(proxy);
 		assertTrue(text.contains("-------------"));
 		assertTrue(text.contains("Queue system status:"));
-		assertTrue(text.contains("0 queued (6 needed / 10 max)"));
+		assertTrue(text.contains("0 queued casual, 0 queued ranked (6 needed / 10 max)"));
 		assertTrue(text.contains("0 queued (3 needed / 16 max)"));
 		assertTrue(text.contains("0 queued (3 needed / 12 max)"));
 		assertFalse(text.contains("starting in"));
@@ -84,7 +84,7 @@ class QueueStatusFormatTest {
 		litestrike.addPlayerToQueue(player());
 		litestrike.addPlayerToQueue(player());
 		String text = rendered(proxy);
-		assertTrue(text.contains("2 queued (6 needed / 10 max)"));
+		assertTrue(text.contains("2 queued casual, 0 queued ranked (6 needed / 10 max)"));
 		assertTrue(text.contains("mall"));
 		assertTrue(text.contains("available (0 players)"));
 		assertTrue(text.contains("cargo"));
